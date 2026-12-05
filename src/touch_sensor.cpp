@@ -1,14 +1,16 @@
 #include "touch_sensor.h"
 
+#include <Preferences.h>
+
 namespace touch {
 namespace {
 
 // ---- Tuning -----------------------------------------------------------------
-// A touch counts when the reading rises this many % above the untouched value,
-// and ends when it falls back below TOUCH_OFF_PCT. Set TOUCH_ON_PCT to about half
-// the rise you see in touch_test for a light touch through the pad's cover.
-constexpr float TOUCH_ON_PCT = 10.0f;  // measured 15 Nov: idle <= 2 %, light tap 17-70 %, press 500 %+
-constexpr float TOUCH_OFF_PCT = 5.0f;
+// A touch counts when the reading rises onPct % above the untouched value, and
+// ends when it falls back below offPct. These are only the defaults: the
+// "calibrate" serial command measures your pad and saves its own values to flash.
+constexpr float DEFAULT_ON_PCT = 10.0f;  // bare copper, 15 Nov: idle <= 2 %, light tap 17-70 %
+constexpr float DEFAULT_OFF_PCT = 5.0f;
 // A touch also ends when the reading falls to this fraction of its own peak, so a
 // hand hovering just above the pad between taps or strokes doesn't merge them.
 constexpr float RELEASE_FRACTION = 0.25f;
@@ -25,6 +27,8 @@ constexpr int PETTING_STROKES = 3;
 // -----------------------------------------------------------------------------
 
 uint8_t padPin = 0;
+float onPct = DEFAULT_ON_PCT;
+float offPct = DEFAULT_OFF_PCT;
 float base = 1;      // untouched value
 float level = 0;     // latest reading
 float peak = 0;      // highest rise during the current touch
@@ -80,7 +84,31 @@ void recalibrate() {
 
 void begin(uint8_t pin) {
   padPin = pin;
+  Preferences prefs;
+  if (prefs.begin("touch", true)) {  // read-only
+    onPct = prefs.getFloat("on", DEFAULT_ON_PCT);
+    offPct = prefs.getFloat("off", DEFAULT_OFF_PCT);
+    prefs.end();
+  }
   recalibrate();
+}
+
+void setThresholds(float on, float off) {
+  onPct = on;
+  offPct = off;
+  Preferences prefs;
+  if (prefs.begin("touch", false)) {
+    prefs.putFloat("on", on);
+    prefs.putFloat("off", off);
+    prefs.end();
+  }
+}
+
+float onThreshold() { return onPct; }
+float offThreshold() { return offPct; }
+
+float readRisePct() {
+  return ((float)touchRead(padPin) - base) * 100.0f / base;
 }
 
 Gesture update() {
@@ -95,16 +123,16 @@ Gesture update() {
   bool wasTouched = isTouched;
   if (!isTouched) {
     // A new touch must rise clearly above the lowest point since the last one
-    // (at least double it, and by TOUCH_ON_PCT), so a hovering hand doesn't count.
+    // (at least double it, and by onPct), so a hovering hand doesn't count.
     if (r < valley) valley = r;
     float floor = max(valley, 0.0f);
-    if (r > floor + max(TOUCH_ON_PCT, floor)) {
+    if (r > floor + max(onPct, floor)) {
       isTouched = true;
       peak = r;
     }
   } else {
     if (r > peak) peak = r;
-    if (r < TOUCH_OFF_PCT || r < peak * RELEASE_FRACTION) {
+    if (r < offPct || r < peak * RELEASE_FRACTION) {
       isTouched = false;
       valley = r;
     }
@@ -112,7 +140,7 @@ Gesture update() {
 
   // Follow slow drift (temperature, humidity, USB vs battery) only while the pad is
   // idle; a hovering hand must not drag the baseline up.
-  if (!isTouched && r < TOUCH_OFF_PCT) {
+  if (!isTouched && r < offPct) {
     base += (level - base) * 0.01f;
     if (r < 0) valley = 0;
   }

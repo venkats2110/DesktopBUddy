@@ -13,9 +13,13 @@
 //   list  - all face names
 //   touch - turn touch logging on/off: one line per touch (for tuning)
 //   raw   - turn live touch readings on/off (5 per second)
-//   cal   - re-learn the untouched value of the pad (hands off!)
+//   calibrate - guided: measures your pad and saves new touch thresholds to flash
+//   thr       - show the touch thresholds; "thr 8 4" sets on/off by hand (saved)
+//   cal       - re-learn the untouched value of the pad (hands off!)
 
 #include <Arduino.h>
+#include <algorithm>
+#include <vector>
 #include "display_config.h"
 #include "face_engine.h"
 #include "pins.h"
@@ -43,6 +47,87 @@ void react(const char* faceName, uint32_t holdMs) {
   faceUntil = holdMs == HOLD_FOREVER ? 0 : millis() + holdMs;
 }
 
+// Keep the face animating while we wait (used during calibration).
+void waitMs(uint32_t ms) {
+  uint32_t end = millis() + ms;
+  while ((int32_t)(end - millis()) > 0) {
+    face::update();
+    delay(5);
+  }
+}
+
+void printThresholds() {
+  Serial.printf("Touch thresholds: on above %.1f%%, off below %.1f%%\n",
+                touch::onThreshold(), touch::offThreshold());
+}
+
+// Guided calibration: measure the idle noise, then a few light taps, and set
+// "on" to half the lightest taps and "off" to half of that, clear of the noise.
+void calibrateTouch() {
+  Serial.println("\n=== Touch calibration ===");
+  Serial.println("1) Take your hands off the pad (and away from the wires)...");
+  for (int i = 3; i > 0; i--) {
+    Serial.printf("   %d\n", i);
+    waitMs(1000);
+  }
+  touch::recalibrate();
+  float idleMax = 0;
+  for (uint32_t end = millis() + 2000; (int32_t)(end - millis()) > 0;) {
+    idleMax = max(idleMax, fabsf(touch::readRisePct()));
+    waitMs(20);
+  }
+  Serial.printf("   Idle noise: up to %.1f%%\n", idleMax);
+
+  float startAt = idleMax * 3 + 2;  // a tap must clearly beat the noise
+  float endAt = idleMax * 2 + 1;
+  Serial.println("2) Now tap the pad LIGHTLY, about once a second, for 8 seconds. Go!");
+  std::vector<float> peaks;
+  bool inTap = false;
+  float tapPeak = 0;
+  for (uint32_t end = millis() + 8000; (int32_t)(end - millis()) > 0;) {
+    float r = touch::readRisePct();
+    if (!inTap && r > startAt) {
+      inTap = true;
+      tapPeak = r;
+    } else if (inTap) {
+      tapPeak = max(tapPeak, r);
+      if (r < endAt) {
+        inTap = false;
+        peaks.push_back(tapPeak);
+        Serial.printf("   tap %d: +%.0f%%\n", (int)peaks.size(), tapPeak);
+      }
+    }
+    waitMs(20);
+  }
+  if (inTap) peaks.push_back(tapPeak);
+
+  if (peaks.size() < 2) {
+    Serial.println("   Saw fewer than 2 taps - nothing changed.");
+    Serial.println("   Check the pad wiring, or try 'raw' to watch the readings.");
+    printThresholds();
+    touch::recalibrate();
+    return;
+  }
+
+  std::sort(peaks.begin(), peaks.end());
+  float light = peaks[peaks.size() / 4];  // one of the lightest taps
+  float on = max(light * 0.5f, startAt);
+  float off = max(on * 0.5f, endAt);
+  if (off >= on) off = on * 0.7f;
+  touch::setThresholds(on, off);
+
+  Serial.printf("   Lightest taps: about +%.0f%%\n", light);
+  printThresholds();
+  if (on > light * 0.7f) {
+    Serial.println("   Warning: weak signal - light touches are close to the noise.");
+    Serial.println("   A thinner cover or a bigger pad will make it more reliable.");
+  }
+  Serial.println("   Saved. Hands off for a moment...");
+  waitMs(1000);
+  touch::recalibrate();
+  Serial.println("=== Done ===\n");
+}
+
 void listFaces() {
   Serial.print("Faces:");
   for (int i = 0; i < FACE_COUNT; i++) Serial.printf(" %s", FACES[i].name);
@@ -66,6 +151,18 @@ void handleSerial() {
       Serial.printf("Touch logging %s\n", logTouches ? "on" : "off");
     } else if (line == "raw") {
       showTouch = !showTouch;
+    } else if (line == "calibrate") {
+      calibrateTouch();
+    } else if (line == "thr") {
+      printThresholds();
+    } else if (line.startsWith("thr ")) {
+      float on = 0, off = 0;
+      if (sscanf(line.c_str() + 4, "%f %f", &on, &off) == 2 && on > off && off > 0) {
+        touch::setThresholds(on, off);
+        printThresholds();
+      } else {
+        Serial.println("Usage: thr <on%> <off%>, e.g. thr 8 4 (on must be above off)");
+      }
     } else if (line == "cal") {
       Serial.println("Re-learning the touch pad - hands off...");
       touch::recalibrate();
@@ -126,7 +223,8 @@ void setup() {
 
   Serial.printf("Deskbot Phase 3: %d faces, head pad on GPIO %d (untouched value %lu).\n",
                 FACE_COUNT, pins::TOUCH_HEAD, (unsigned long)touch::baseline());
-  Serial.println("Type a face name, 'list', 'touch', 'raw' or 'cal'.");
+  printThresholds();
+  Serial.println("Type 'calibrate' to tune the pad, or a face name, 'list', 'touch', 'raw', 'thr', 'cal'.");
 }
 
 void loop() {

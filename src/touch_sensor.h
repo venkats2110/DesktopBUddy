@@ -2,8 +2,8 @@
 // Turns the raw touch readings into gestures the face can react to.
 //
 // On the ESP32-S3 the reading goes UP when a finger is on the pad.
-// Run the touch_test environment first to see your own numbers, then tune
-// TOUCH_ON_PCT / TOUCH_OFF_PCT at the top of touch_sensor.cpp.
+// Thresholds are set by the "calibrate" serial command in main.cpp and saved
+// to flash, so a new pad or cover needs no code change.
 #pragma once
 
 #include <Arduino.h>
@@ -25,6 +25,14 @@ void begin(uint8_t pin);
 
 // Call every loop. Returns a gesture once, at the moment it is recognised.
 Gesture update();
+
+// Touch thresholds in % rise. setThresholds also saves them to flash.
+void setThresholds(float onPct, float offPct);
+float onThreshold();
+float offThreshold();
+
+// One fresh reading as % rise over the baseline (for calibration; no gesture logic).
+float readRisePct();
 
 // Re-learn the untouched value (e.g. after moving from USB to battery power).
 void recalibrate();
