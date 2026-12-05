@@ -44,20 +44,68 @@ const char* deviceName(uint8_t addr) {
   }
 }
 
-void scanBus() {
-  Serial.println("\nScanning I2C bus (SDA 8, SCL 9)...");
+// Checks the two I2C wires without using I2C at all. The GY-87 has its own
+// pull-up resistors on SDA and SCL, so when a wire really reaches a powered
+// module, that pin reads HIGH even against the ESP32's weak pull-down.
+void wireCheck() {
+  Wire.end();
+  Serial.println("\nWire check (no I2C, just the pins):");
+  const uint8_t sda = pins::I2C_SDA, scl = pins::I2C_SCL;
+
+  pinMode(sda, INPUT_PULLDOWN);
+  pinMode(scl, INPUT_PULLDOWN);
+  delay(5);
+  bool sdaHigh = digitalRead(sda), sclHigh = digitalRead(scl);
+  Serial.printf("  GPIO %d (SDA): %s\n", sda,
+                sdaHigh ? "HIGH - reaches the module (good)" : "LOW - wire not reaching a powered GY-87");
+  Serial.printf("  GPIO %d (SCL): %s\n", scl,
+                sclHigh ? "HIGH - reaches the module (good)" : "LOW - wire not reaching a powered GY-87");
+
+  // Pull SDA low and see if SCL follows: if it does, the two are touching.
+  if (sdaHigh && sclHigh) {
+    pinMode(sda, OUTPUT);
+    digitalWrite(sda, LOW);
+    delay(2);
+    bool sclFollows = !digitalRead(scl);
+    pinMode(sda, INPUT_PULLDOWN);
+    Serial.println(sclFollows ? "  SDA and SCL are SHORTED together (solder bridge or same breadboard row)"
+                              : "  SDA and SCL are separate (good)");
+  }
+  Serial.println("  (LOW on both is also what you get if VCC_IN or GND isn't connected.)");
+}
+
+int scanWith(uint8_t sda, uint8_t scl, uint32_t hz, bool print) {
+  Wire.end();
+  Wire.begin(sda, scl, hz);
   int found = 0;
   for (uint8_t addr = 1; addr < 127; addr++) {
     Wire.beginTransmission(addr);
     if (Wire.endTransmission() == 0) {
-      Serial.printf("  found 0x%02X  %s\n", addr, deviceName(addr));
+      if (print) Serial.printf("  found 0x%02X  %s\n", addr, deviceName(addr));
       found++;
     }
   }
-  if (found == 0) {
-    Serial.println("  Nothing found. Check: SDA on 8, SCL on 9, VCC_IN on 3V3, GND on GND,");
-    Serial.println("  and that the GY-87 header pins are soldered.");
+  return found;
+}
+
+void scanBus() {
+  Serial.println("\nScanning I2C bus (SDA 8, SCL 9, 400 kHz)...");
+  if (scanWith(pins::I2C_SDA, pins::I2C_SCL, 400000, true) > 0) return;
+
+  Serial.println("  Nothing found. Trying a slower bus (100 kHz)...");
+  if (scanWith(pins::I2C_SDA, pins::I2C_SCL, 100000, true) > 0) {
+    Serial.println("  -> Works only when slow: wires too long or a weak contact. Shorten/push them in.");
+    return;
   }
+  Serial.println("  Still nothing. Trying with SDA and SCL swapped...");
+  if (scanWith(pins::I2C_SCL, pins::I2C_SDA, 100000, true) > 0) {
+    Serial.println("  -> SDA and SCL wires are SWAPPED. Swap the two wires on the GY-87 and press RST.");
+    scanWith(pins::I2C_SDA, pins::I2C_SCL, 400000, false);  // back to the real pins
+    return;
+  }
+  scanWith(pins::I2C_SDA, pins::I2C_SCL, 400000, false);
+  wireCheck();
+  Wire.begin(pins::I2C_SDA, pins::I2C_SCL, 400000);
 }
 
 bool mpuReady = false;
