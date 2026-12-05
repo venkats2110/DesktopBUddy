@@ -27,10 +27,16 @@ constexpr float QUIET_GYRO = 6.0f;   // deg/s (still: ~0.5 after offset removal)
 constexpr float QUIET_ACC = 0.05f;   // g
 constexpr uint32_t REST_MS = 1000;   // quiet this long = resting on the desk
 
-// Picked up: pushed upward (along gravity) by more than this for this long,
-// starting from rest. Lifts measured +0.08 to +0.15 g for ~0.3 s.
+// Picked up, starting from the desk, by either of:
+//  - pushed upward (along gravity) by more than LIFT_G for LIFT_MS
+//    (firm lifts measured +0.08 to +0.15 g for ~0.3 s), or
+//  - moving upward faster than LIFT_SPEED for LIFT_SPEED_MS (catches slow,
+//    gentle lifts: a 10 cm lift in 1 s barely pushes 0.04 g but reaches ~0.2 m/s).
+// 5 Dec: firm-only rule missed gentle lifts ("only randomly").
 constexpr float LIFT_G = 0.07f;
 constexpr uint32_t LIFT_MS = 100;
+constexpr float LIFT_SPEED = 0.12f;  // m/s
+constexpr uint32_t LIFT_SPEED_MS = 80;
 
 // Put down: quiet again for this long after being held (hands jitter 10-30 deg/s).
 constexpr uint32_t PUTDOWN_MS = 1000;
@@ -59,9 +65,12 @@ constexpr uint32_t RIGHT_MS = 500;
 constexpr float FALL_G = 0.30f;
 constexpr uint32_t FALL_MS = 40;
 
-// Nudged: a single bump bigger than this (|a| away from 1 g) after resting
-// quietly. Measured pushes: +0.55 to +0.72 g. Lifts start at +0.06 g.
-constexpr float NUDGE_G = 0.25f;
+// Nudged: after resting quietly, a bump bigger than NUDGE_G (|a| away from 1 g)
+// or a twitch faster than NUDGE_GYRO. Firm pushes measured +0.55 to +0.72 g and
+// 42-88 deg/s; resting is ~0.01 g and ~0.5 deg/s. 5 Dec: 0.25 g alone needed a
+// hard push.
+constexpr float NUDGE_G = 0.12f;
+constexpr float NUDGE_GYRO = 25.0f;
 constexpr uint32_t NUDGE_QUIET_MS = 300;
 constexpr uint32_t NUDGE_COOLDOWN_MS = 1500;
 // ----------------------------------------------------------------------------
@@ -105,9 +114,12 @@ void task(void*) {
   float grav[3] = {0, 0, gRef};   // slow average of acceleration = gravity direction
   float restGrav[3] = {0, 0, 1};  // gravity direction frozen while resting
   float liftF = 0;                // smoothed upward push
+  float vUp = 0;                  // upward speed, m/s (leaky, reset when quiet)
+  uint32_t speedSince = 0;
   uint32_t quietSince = millis(), liftSince = 0, tipSince = 0, rightSince = 0;
   uint32_t fallSince = 0, lastFastRoll = 0, lastNudge = 0, lastShakeEvt = 0, lastLive = 0;
-  uint32_t prevQuietFor = 0, lastQuietAt = millis();
+  uint32_t prevQuietFor = 0;
+  bool restLearned = false;
   bool resting = false, fallReported = false;
   float winMax = 0, winAccMax = 0;
   int shakyCount = 0;
@@ -139,11 +151,12 @@ void task(void*) {
     bool quiet = gm < QUIET_GYRO && dev < QUIET_ACC;
     if (!quiet) quietSince = now;
     uint32_t quietFor = now - quietSince;
-    // Stay "resting" through the first moments of a movement, so a lift can be
-    // recognised; give it up if the movement goes on without being a lift.
-    if (quiet) lastQuietAt = now;
-    if (resting && now - lastQuietAt > 600) resting = false;
-    if (quietFor >= REST_MS && !resting) {
+    // "resting" means "on the desk": it stays set through grabbing, wobbles and
+    // slides, and only ends with a lift, shake, drop or tip-over. Each new quiet
+    // second re-learns which way gravity points.
+    if (quietFor < REST_MS) restLearned = false;
+    if (quietFor >= REST_MS && !restLearned) {
+      restLearned = true;
       resting = true;
       float m = gravM > 0.3f ? gravM : 1;
       for (int i = 0; i < 3; i++) restGrav[i] = grav[i] / m;
@@ -221,19 +234,29 @@ void task(void*) {
     // Picked up: upward push along the resting gravity direction
     float up = a[0] * restGrav[0] + a[1] * restGrav[1] + a[2] * restGrav[2] - gRef;
     liftF += 0.15f * (up - liftF);  // ~30 ms smoothing
+    if (quietFor > 50) vUp = 0;
+    else vUp = vUp * (1 - SAMPLE_MS / 1000.0f) + up * 9.81f * (SAMPLE_MS / 1000.0f);  // leaks over ~1 s
     if (resting && !isHeld && !isTipped) {
       if (liftF > LIFT_G) {
         if (!liftSince) liftSince = now;
-        if (now - liftSince >= LIFT_MS) {
-          isHeld = true;
-          resting = false;
-          liftSince = 0;
-          char why[48];
-          snprintf(why, sizeof why, "pushed up %.2f g", liftF);
-          emit(Event::PickedUp, why);
-        }
       } else {
         liftSince = 0;
+      }
+      if (vUp > LIFT_SPEED) {
+        if (!speedSince) speedSince = now;
+      } else {
+        speedSince = 0;
+      }
+      bool pushed = liftSince && now - liftSince >= LIFT_MS;
+      bool rising = speedSince && now - speedSince >= LIFT_SPEED_MS;
+      if (pushed || rising) {
+        isHeld = true;
+        resting = false;
+        liftSince = speedSince = 0;
+        char why[64];
+        snprintf(why, sizeof why, "%s: push %.2f g, speed %.2f m/s", pushed ? "pushed up" : "rising",
+                 liftF, vUp);
+        emit(Event::PickedUp, why);
       }
     }
 
@@ -245,19 +268,20 @@ void task(void*) {
 
     // Nudged: one sharp bump after a quiet spell on the desk. The bump itself
     // resets quietSince, so look at how long it was quiet up to the last sample.
-    if (!isHeld && !isTipped && dev > NUDGE_G && prevQuietFor >= NUDGE_QUIET_MS &&
+    if (!isHeld && !isTipped && (dev > NUDGE_G || gm > NUDGE_GYRO) && prevQuietFor >= NUDGE_QUIET_MS &&
         now - lastNudge > NUDGE_COOLDOWN_MS) {
       lastNudge = now;
       char why[48];
-      snprintf(why, sizeof why, "bump %.2f g after %lu ms quiet", dev, (unsigned long)prevQuietFor);
+      snprintf(why, sizeof why, "bump %.2f g, twitch %.0f deg/s after %lu ms quiet", dev, gm,
+               (unsigned long)prevQuietFor);
       emit(Event::Nudged, why);
     }
     prevQuietFor = quietFor;
 
     if (live && now - lastLive >= 200) {
       lastLive = now;
-      Serial.printf("[motion] |a| %.2f  up %+.2f  gyro %6.1f  tilt %3.0f  shaky %d/10  quiet %4lu ms  %s%s%s%s\n",
-                    am, liftF, gm, tiltDeg, shakyCount, (unsigned long)quietFor,
+      Serial.printf("[motion] |a| %.2f  up %+.2f  v %+.2f  gyro %6.1f  tilt %3.0f  shaky %d/10  quiet %4lu ms  %s%s%s%s\n",
+                    am, liftF, vUp, gm, tiltDeg, shakyCount, (unsigned long)quietFor,
                     resting ? "resting " : "", isHeld ? "held " : "",
                     isShaking ? "shaking " : "", isTipped ? "tipped" : "");
     }

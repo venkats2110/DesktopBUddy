@@ -41,9 +41,9 @@ It gets tested once the robot is in its body (Phase 8), over a cushion.
 - Type `mlive` to watch live values (5 lines a second): `|a|`, `up` (upward push in g),
   `gyro` (deg/s), `tilt` (degrees from upright) and the state (resting / held / shaking / tipped).
 - Thresholds are at the top of `src/motion.cpp`, each with the reading it came from:
-  - lift not noticed: lower `LIFT_G` (0.07) a little
-  - surprised too often: raise `NUDGE_G` (0.25)
-  - nudge not noticed: lower `NUDGE_G`
+  - lift not noticed: lower `LIFT_SPEED` (0.12 m/s) or `LIFT_G` (0.07)
+  - surprised too often: raise `NUDGE_G` (0.12) or `NUDGE_GYRO` (25)
+  - nudge not noticed: lower `NUDGE_G` or `NUDGE_GYRO`
   - shake not noticed: lower `SHAKE_GYRO` (150), `SHAKE_ACC` (1.30) or `SHAKE_ON` (5)
   - tilting sets off dizzy: raise `SHAKE_ACC` or `SHAKE_GYRO`
   - tip not noticed: lower `TIP_GYRO` (300)
