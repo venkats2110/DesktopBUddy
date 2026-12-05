@@ -39,6 +39,7 @@ const char* deviceName(uint8_t addr) {
     case 0x77: return "BMP180 (air pressure / temperature)";
     case 0x1E: return "HMC5883L (compass)";
     case 0x0D: return "QMC5883L (compass, common on clones)";
+    case 0x2C: return "QMC5883P (compass, newer clones - not used)";
     case 0x29: return "VL53L0X (distance)";
     default: return "unknown";
   }

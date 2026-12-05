@@ -8,6 +8,20 @@
 //   long petting     -> love
 //   3-second press   -> asleep (a pat wakes it up again)
 //
+// Step 2 (motion): the GY-87 (MPU6050, I2C on 8/9) drives the face too.
+//   picked up              -> excited
+//   shaken                 -> dizzy
+//   tipped over / dropped  -> crying (stays while it lies tipped; happy when set upright)
+//   sudden nudge           -> surprised
+//
+// Who wins when several things happen (higher number wins; equal replaces):
+//   4 crying (tipped / dropped)   3 dizzy (shaken)   2 touch faces (happy, grumpy, love)
+//   1 excited (picked up), asleep   0 surprised (nudged)
+//   So: a fall or a shake always shows; petting beats being held; picking it up
+//   wakes it from sleep, a desk nudge doesn't. Nudges and lifts are ignored while
+//   the head pad is being touched (and 0.6 s after), because touching the head
+//   jiggles the robot.
+//
 // Serial Monitor (115200):
 //   a face name (e.g. "grumpy") shows that face for a few seconds
 //   list  - all face names
@@ -16,12 +30,15 @@
 //   calibrate - guided: measures your pad and saves new touch thresholds to flash
 //   thr       - show the touch thresholds; "thr 8 4" sets on/off by hand (saved)
 //   cal       - re-learn the untouched value of the pad (hands off!)
+//   motion    - turn motion logging on/off: one line per motion event (for tuning)
+//   mlive     - turn live motion readings on/off (5 per second)
 
 #include <Arduino.h>
 #include <algorithm>
 #include <vector>
 #include "display_config.h"
 #include "face_engine.h"
+#include "motion.h"
 #include "pins.h"
 #include "touch_sensor.h"
 
@@ -32,19 +49,35 @@ constexpr uint32_t HOLD_FOREVER = 0;
 int neutralFace = 0;
 uint32_t faceUntil = 0;   // when to go back to neutral (0 = stay)
 bool faceHeld = false;    // a reaction face is on screen
+int heldPrio = -1;        // priority of that face (see the table at the top)
+uint32_t lastTouchMs = 0; // last time the head pad was touched
 bool showTouch = false;   // print live touch readings
 bool logTouches = false;  // print one line per touch
 
+// Priorities (higher wins, equal replaces).
+constexpr int PRIO_NUDGE = 0, PRIO_LIFT = 1, PRIO_SLEEP = 1, PRIO_TOUCH = 2, PRIO_SHAKE = 3,
+              PRIO_FALL = 4, PRIO_MANUAL = 9;
+
 // Show a face by name and keep it for holdMs, then drift back to neutral.
-void react(const char* faceName, uint32_t holdMs) {
+// Ignored if a more important face is already showing.
+bool react(const char* faceName, uint32_t holdMs, int prio) {
+  if (faceHeld && prio < heldPrio) return false;
   int i = face::find(faceName);
   if (i < 0) {
     Serial.printf("No face called '%s' in faces.h\n", faceName);
-    return;
+    return false;
   }
   if (face::current() != i) face::show(i);
   faceHeld = true;
+  heldPrio = prio;
   faceUntil = holdMs == HOLD_FOREVER ? 0 : millis() + holdMs;
+  return true;
+}
+
+void releaseFace() {
+  faceHeld = false;
+  heldPrio = -1;
+  face::show(neutralFace);
 }
 
 // Keep the face animating while we wait (used during calibration).
@@ -167,9 +200,18 @@ void handleSerial() {
       Serial.println("Re-learning the touch pad - hands off...");
       touch::recalibrate();
       Serial.printf("Untouched value: %lu\n", (unsigned long)touch::baseline());
+    } else if (line == "motion") {
+      static bool on = false;
+      on = !on;
+      motion::setDebug(on);
+      Serial.printf("Motion logging %s\n", on ? "on" : "off");
+    } else if (line == "mlive") {
+      static bool on = false;
+      on = !on;
+      motion::setLive(on);
     } else if (line.length()) {
       if (face::find(line.c_str()) >= 0) {
-        react(line.c_str(), 4000);
+        react(line.c_str(), 4000, PRIO_MANUAL);
         Serial.printf("Face: %s\n", line.c_str());
       } else {
         Serial.printf("Unknown command '%s'. ", line.c_str());
@@ -185,12 +227,13 @@ void handleTouch() {
   if (g != touch::Gesture::None) Serial.printf("Touch: %s\n", touch::name(g));
 
   switch (g) {
-    case touch::Gesture::Pat:       react("happy", 3000); break;
-    case touch::Gesture::RapidTaps: react("grumpy", 3000); break;
-    case touch::Gesture::Petting:   react("love", 4000); break;
-    case touch::Gesture::LongPress: react("asleep", HOLD_FOREVER); break;
+    case touch::Gesture::Pat:       react("happy", 3000, PRIO_TOUCH); break;
+    case touch::Gesture::RapidTaps: react("grumpy", 3000, PRIO_TOUCH); break;
+    case touch::Gesture::Petting:   react("love", 4000, PRIO_TOUCH); break;
+    case touch::Gesture::LongPress: react("asleep", HOLD_FOREVER, PRIO_SLEEP); break;
     default: break;
   }
+  if (touch::touched() || g != touch::Gesture::None) lastTouchMs = millis();
 
   static uint32_t nextPrint = 0;
   if (showTouch && millis() >= nextPrint) {
@@ -198,6 +241,45 @@ void handleTouch() {
     Serial.printf("touch raw %lu  base %lu  rise %+.1f%%  %s\n",
                   (unsigned long)touch::raw(), (unsigned long)touch::baseline(),
                   touch::risePct(), touch::touched() ? "TOUCHED" : "");
+  }
+}
+
+void handleMotion() {
+  bool touchNear = millis() - lastTouchMs < 600;  // touching the head jiggles the robot
+  for (motion::Event e = motion::poll(); e != motion::Event::None; e = motion::poll()) {
+    bool wasDizzy = faceHeld && heldPrio == PRIO_SHAKE;
+    bool shown = false;
+    const char* note = "";
+    switch (e) {
+      case motion::Event::Dropped:
+        shown = react("crying", motion::tipped() ? HOLD_FOREVER : 4000, PRIO_FALL);
+        break;
+      case motion::Event::TippedOver:
+        shown = react("crying", HOLD_FOREVER, PRIO_FALL);  // until it's set upright
+        break;
+      case motion::Event::Righted:
+        if (faceHeld && heldPrio == PRIO_FALL) releaseFace();
+        shown = react("happy", 2000, PRIO_TOUCH);  // relieved
+        break;
+      case motion::Event::Shaken:
+        // Repeats every 0.5 s while shaking, so dizzy lasts 3 s after it stops.
+        shown = react("dizzy", 3000, PRIO_SHAKE);
+        if (shown && wasDizzy) continue;  // already dizzy: don't log every repeat
+        break;
+      case motion::Event::PickedUp:
+        if (touchNear) note = " (ignored: head pad touched)";
+        else shown = react("excited", 3000, PRIO_LIFT);
+        break;
+      case motion::Event::Nudged:
+        if (touchNear) note = " (ignored: head pad touched)";
+        else shown = react("surprised", 1500, PRIO_NUDGE);
+        break;
+      default:
+        shown = true;  // put down: no face of its own
+        break;
+    }
+    if (!shown && !*note) note = " (ignored: a more important face is showing)";
+    Serial.printf("Motion: %s%s\n", motion::name(e), note);
   }
 }
 
@@ -221,20 +303,26 @@ void setup() {
 
   touch::begin(pins::TOUCH_HEAD);  // hands off the pad while this runs
 
+  // Keep the robot still for a second while this learns the gyro offset.
+  if (motion::begin(pins::I2C_SDA, pins::I2C_SCL)) {
+    Serial.println("Motion sensor ready (MPU6050 at 0x68).");
+  } else {
+    Serial.println("Motion sensor not found - check the GY-87 wiring. Running without it.");
+  }
+
   Serial.printf("Deskbot Phase 3: %d faces, head pad on GPIO %d (untouched value %lu).\n",
                 FACE_COUNT, pins::TOUCH_HEAD, (unsigned long)touch::baseline());
   printThresholds();
-  Serial.println("Type 'calibrate' to tune the pad, or a face name, 'list', 'touch', 'raw', 'thr', 'cal'.");
+  Serial.println("Type 'calibrate' to tune the pad, or a face name, 'list', 'touch', 'raw', 'thr', 'cal',");
+  Serial.println("'motion' (log motion events), 'mlive' (live motion readings).");
 }
 
 void loop() {
   handleSerial();
   handleTouch();
+  handleMotion();
 
-  if (faceHeld && faceUntil != 0 && (int32_t)(millis() - faceUntil) >= 0) {
-    faceHeld = false;
-    face::show(neutralFace);
-  }
+  if (faceHeld && faceUntil != 0 && (int32_t)(millis() - faceUntil) >= 0) releaseFace();
 
   face::update();
 }
