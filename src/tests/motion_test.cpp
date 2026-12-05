@@ -140,9 +140,25 @@ void setup() {
 
 void loop() {
   while (Serial.available()) {
-    if (Serial.read() == 's') {
+    char c = Serial.read();
+    if (c == 's') {
       scanBus();
       if (!mpuReady) mpuReady = setupMpu();
+    } else if (c == 'l') {
+      // Solder-joint check: the ESP32 pulls SDA and SCL hard to 0 V. Measure the
+      // GY-87's SDA/SCL pins: ~0 V means the ESP32 pin really drives the wire;
+      // ~3.3 V means the ESP32 header pin is not joined to the board (reflow it).
+      Wire.end();
+      pinMode(pins::I2C_SDA, OUTPUT);
+      pinMode(pins::I2C_SCL, OUTPUT);
+      digitalWrite(pins::I2C_SDA, LOW);
+      digitalWrite(pins::I2C_SCL, LOW);
+      mpuReady = false;
+      Serial.println("\nHolding GPIO 8 (SDA) and GPIO 9 (SCL) at 0 V.");
+      Serial.println("Measure the GY-87 SDA and SCL pins to GND now:");
+      Serial.println("  ~0 V   -> that ESP32 pin is fine");
+      Serial.println("  ~3.3 V -> that ESP32 header pin's solder joint is broken");
+      Serial.println("Type s to release the pins and scan again.");
     }
   }
   if (!mpuReady) {
