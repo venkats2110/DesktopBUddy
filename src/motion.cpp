@@ -35,10 +35,13 @@ constexpr uint32_t LIFT_MS = 100;
 // Put down: quiet again for this long after being held (hands jitter 10-30 deg/s).
 constexpr uint32_t PUTDOWN_MS = 1000;
 
-// Shaken: at least SHAKE_ON of the last 10 windows (0.1 s each) had the gyro
-// above SHAKE_GYRO; it stops when fewer than SHAKE_OFF do. A tip-over only
-// fills 2-3 windows, a lift or tilt none.
-constexpr float SHAKE_GYRO = 120.0f;
+// Shaken: at least SHAKE_ON of the last 10 windows (0.1 s each) were "shaky":
+// gyro above SHAKE_GYRO AND a jolt above SHAKE_ACC. It stops when fewer than
+// SHAKE_OFF are. Real shakes: 150-330 deg/s with |a| 1.35-2.06 g in most windows.
+// Hand tilts can turn fast but never jolted above 1.21 g (5 Dec: a tilt alone
+// set off the old gyro-only rule). A tip-over fills only 2-3 windows.
+constexpr float SHAKE_GYRO = 150.0f;
+constexpr float SHAKE_ACC = 1.30f;
 constexpr int SHAKE_ON = 5;
 constexpr int SHAKE_OFF = 2;
 
@@ -106,9 +109,10 @@ void task(void*) {
   uint32_t fallSince = 0, lastFastRoll = 0, lastNudge = 0, lastShakeEvt = 0, lastLive = 0;
   uint32_t prevQuietFor = 0, lastQuietAt = millis();
   bool resting = false, fallReported = false;
-  float winMax = 0;
+  float winMax = 0, winAccMax = 0;
+  int shakyCount = 0;
   int winCount = 0, winIdx = 0;
-  float windows[10] = {0};
+  bool windows[10] = {false};
   int errors = 0;
 
   TickType_t wake = xTaskGetTickCount();
@@ -151,13 +155,16 @@ void task(void*) {
 
     // Shake windows (0.1 s each)
     winMax = max(winMax, gm);
+    winAccMax = max(winAccMax, am);
     if (++winCount >= 20) {
-      windows[winIdx] = winMax;
+      windows[winIdx] = winMax > SHAKE_GYRO && winAccMax > SHAKE_ACC;
       winIdx = (winIdx + 1) % 10;
       winMax = 0;
+      winAccMax = 0;
       winCount = 0;
       int fast = 0;
-      for (float w : windows) fast += w > SHAKE_GYRO;
+      for (bool w : windows) fast += w;
+      shakyCount = fast;
       if (!isShaking && fast >= SHAKE_ON) {
         isShaking = true;
         isHeld = true;  // nobody shakes a robot that's sitting on the desk
@@ -249,8 +256,9 @@ void task(void*) {
 
     if (live && now - lastLive >= 200) {
       lastLive = now;
-      Serial.printf("[motion] |a| %.2f  up %+.2f  gyro %6.1f  tilt %3.0f  %s%s%s%s\n", am, liftF, gm,
-                    tiltDeg, resting ? "resting " : "", isHeld ? "held " : "",
+      Serial.printf("[motion] |a| %.2f  up %+.2f  gyro %6.1f  tilt %3.0f  shaky %d/10  quiet %4lu ms  %s%s%s%s\n",
+                    am, liftF, gm, tiltDeg, shakyCount, (unsigned long)quietFor,
+                    resting ? "resting " : "", isHeld ? "held " : "",
                     isShaking ? "shaking " : "", isTipped ? "tipped" : "");
     }
   }

@@ -44,6 +44,7 @@ It gets tested once the robot is in its body (Phase 8), over a cushion.
   - lift not noticed: lower `LIFT_G` (0.07) a little
   - surprised too often: raise `NUDGE_G` (0.25)
   - nudge not noticed: lower `NUDGE_G`
-  - shake not noticed: lower `SHAKE_GYRO` (120) or `SHAKE_ON` (5)
+  - shake not noticed: lower `SHAKE_GYRO` (150), `SHAKE_ACC` (1.30) or `SHAKE_ON` (5)
+  - tilting sets off dizzy: raise `SHAKE_ACC` or `SHAKE_GYRO`
   - tip not noticed: lower `TIP_GYRO` (300)
 - Send me the `motion` and `mlive` lines from around the miss and I'll tune it.
