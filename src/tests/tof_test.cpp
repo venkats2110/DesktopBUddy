@@ -11,7 +11,8 @@
 //
 // Then it prints the three distances in mm, 10 times a second.
 // Build it with the "tof_test" environment. Upload, press RST, open the
-// Serial Monitor. Type s + Enter to scan and set everything up again.
+// Serial Monitor. Type s + Enter to scan and set everything up again,
+// 1 + Enter to retry on a slower 100 kHz bus, 4 + Enter for 400 kHz again.
 
 #include <Arduino.h>
 #include <VL53L0X.h>
@@ -31,6 +32,17 @@ Tof sensors[3] = {
     {"cliff L", pins::XSHUT_CLIFF_LEFT, 0x31},
     {"cliff R", pins::XSHUT_CLIFF_RIGHT, 0x29},
 };
+
+uint32_t busHz = 400000;
+
+// Model ID register 0xC0: a real VL53L0X answers 0xEE.
+int readModelId(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  Wire.write(0xC0);
+  if (Wire.endTransmission(false) != 0) return -1;
+  if (Wire.requestFrom(addr, (uint8_t)1) != 1) return -1;
+  return Wire.read();
+}
 
 bool present(uint8_t addr) {
   Wire.beginTransmission(addr);
@@ -69,11 +81,19 @@ bool startSensor(Tof& s) {
     Serial.printf("  %-8s not found\n", s.name);
     return false;
   }
+  int id = readModelId(0x29);
   s.dev = VL53L0X();  // fresh object, talks to 0x29
   s.dev.setBus(&Wire);
-  s.dev.setTimeout(100);
+  s.dev.setTimeout(500);
   if (!s.dev.init()) {
-    Serial.printf("  %-8s found but would not start\n", s.name);
+    Serial.printf("  %-8s found but would not start (model ID 0x%02X, should be 0xEE; I2C status %d)\n",
+                  s.name, id & 0xFF, s.dev.last_status);
+    if (id != 0xEE) {
+      Serial.println("           -> wrong ID: two sensors may be answering at once (a SHUT wire not");
+      Serial.println("              holding a cliff sensor off), or SDA/SCL is unreliable.");
+    } else {
+      Serial.println("           -> ID is right but start-up timed out: try the slower bus (type 1).");
+    }
     return false;
   }
   if (s.address != 0x29) s.dev.setAddress(s.address);
@@ -83,7 +103,10 @@ bool startSensor(Tof& s) {
 }
 
 void setupSensors() {
-  Serial.println("\nHolding both cliff sensors off (XSHUT LOW)...");
+  Wire.end();
+  Wire.begin(pins::I2C_SDA, pins::I2C_SCL, busHz);
+  Serial.printf("\nI2C bus at %lu kHz. Holding both cliff sensors off (XSHUT LOW)...\n",
+                (unsigned long)(busHz / 1000));
   for (Tof& s : sensors) {
     s.ok = false;
     if (s.xshut >= 0) {
@@ -120,7 +143,10 @@ void setup() {
 
 void loop() {
   while (Serial.available()) {
-    if (Serial.read() == 's') setupSensors();
+    char c = Serial.read();
+    if (c == 's') setupSensors();
+    if (c == '1') { busHz = 100000; setupSensors(); }  // slower, more forgiving bus
+    if (c == '4') { busHz = 400000; setupSensors(); }
   }
   static uint32_t next = 0;
   if (millis() < next) return;
