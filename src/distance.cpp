@@ -28,7 +28,11 @@ constexpr uint8_t GONE_COUNT = 3;
 // Cliff sensors: the desk reads 46-52 mm; past an edge there is nothing
 constexpr uint16_t EDGE_MM = 80;        // above this (or nothing) = no desk
 constexpr uint8_t EDGE_COUNT = 2;       // readings in a row before a cliff says "edge"
-constexpr uint8_t DESK_COUNT = 3;       // readings in a row before it says "desk" again
+// "Desk again" must be much harder to claim than "edge": in open air the
+// cliffs give odd stray short readings (cliff L: 37-73 mm, a few in a row),
+// and with only 3 in a row the scared face flickered back to neutral (7 Dec).
+constexpr uint8_t DESK_COUNT = 8;       // readings in a row (~0.27 s) before it says "desk"
+constexpr uint32_t CLEAR_HOLD_MS = 500; // and both cliffs must keep seeing it this long
 constexpr uint32_t EDGE_HOLD_MS = 150;  // and the edge must last this long
 constexpr uint32_t ARM_MS = 1000;       // both cliffs see the desk this long -> edge checks on
 
@@ -230,10 +234,10 @@ void updateEdge(uint32_t now) {
     } else {
       edgeSince = 0;
     }
-  } else if (desk || !onDesk) {
+  } else if (!onDesk || (desk && now - bothDeskSince >= CLEAR_HOLD_MS)) {
     edgeOn = false;
     edgeSince = 0;
-    emit(Event::EdgeClear, desk ? "both cliffs see the desk" : "picked up");
+    emit(Event::EdgeClear, onDesk ? "both cliffs see the desk" : "picked up");
   }
 }
 

@@ -48,4 +48,5 @@ out of the space above each sensor's window unless a test says otherwise.
   - boop too hard to trigger: raise `BOOP_MM` (80)
   - scared when the robot is still on the desk: raise `EDGE_MM` (80) or `EDGE_HOLD_MS` (150)
   - edge noticed too late: lower `EDGE_HOLD_MS`
+  - scared flickers back to neutral after an edge: raise `DESK_COUNT` (8) or `CLEAR_HOLD_MS` (500)
 - The cliff thresholds are for sensors ~4 cm above the desk. Re-check them once the sensors sit in the body (Phase 8).
