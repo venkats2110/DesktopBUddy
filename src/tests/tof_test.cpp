@@ -44,6 +44,27 @@ int readModelId(uint8_t addr) {
   return Wire.read();
 }
 
+void writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+// Software reset (register 0xBF), the same way ST's own driver does it:
+// clears a sensor left half-started by an earlier failed attempt, which a
+// press of RST can't do because the sensors stay powered.
+bool softReset(uint8_t addr) {
+  writeReg(addr, 0xBF, 0x00);
+  uint32_t t = millis();
+  while (readModelId(addr) != 0 && millis() - t < 100) delay(1);  // reads 0 while in reset
+  writeReg(addr, 0xBF, 0x01);
+  t = millis();
+  while (readModelId(addr) != 0xEE && millis() - t < 200) delay(1);
+  delay(5);
+  return readModelId(addr) == 0xEE;
+}
+
 bool present(uint8_t addr) {
   Wire.beginTransmission(addr);
   return Wire.endTransmission() == 0;
@@ -81,6 +102,7 @@ bool startSensor(Tof& s) {
     Serial.printf("  %-8s not found\n", s.name);
     return false;
   }
+  if (!softReset(0x29)) Serial.printf("  %-8s did not come back after a reset\n", s.name);
   int id = readModelId(0x29);
   s.dev = VL53L0X();  // fresh object, talks to 0x29
   s.dev.setBus(&Wire);
