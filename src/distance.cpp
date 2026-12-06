@@ -142,7 +142,7 @@ int startAll() {
       // A cliff sensor needs 0x29 to itself while it starts. If the front
       // sensor failed and is still sitting there, keep the cliffs off.
       if (present(0x29)) {
-        Serial.printf("  %-8s skipped: the front sensor is stuck at 0x29\n", s.name);
+        Serial.printf("  %-8s skipped: 0x29 is still taken by a sensor that didn't start\n", s.name);
         continue;
       }
       pinMode(s.xshut, INPUT);  // let this one switch on
@@ -247,7 +247,7 @@ void taskFn(void*) {
 }  // namespace
 
 bool begin(uint8_t sda, uint8_t scl) {
-  Wire.begin(sda, scl, 400000);
+  Wire.begin(sda, scl, pins::I2C_HZ);
   if (!events) events = xQueueCreate(16, sizeof(Event));
   Serial.println("Distance sensors:");
   int running = startAll();
@@ -263,7 +263,7 @@ void service() {
     first = false;
     for (Sensor& s : sensors) s.lastData = now;
   }
-  if (now - lastPoll < 10) return;
+  if (now - lastPoll < 30) return;  // a new reading comes about every 33 ms
   lastPoll = now;
 
   bool lost = false;
@@ -284,7 +284,9 @@ void service() {
     } else if (now - s.lastData > SILENT_MS) {
       s.ok = false;
       lost = true;
-      Serial.printf("[distance] %s stopped answering (loose wire?)\n", s.name);
+      Serial.printf("[distance] %s went silent: %s\n", s.name,
+                    present(s.address) ? "answers on I2C but no new readings"
+                                       : "not answering on I2C (loose wire?)");
     }
   }
   updateEdge(now);

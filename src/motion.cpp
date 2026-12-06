@@ -10,6 +10,7 @@
 #include "motion.h"
 #include <Wire.h>
 #include "distance.h"
+#include "pins.h"
 
 namespace motion {
 namespace {
@@ -293,7 +294,7 @@ void task(void*) {
 }  // namespace
 
 bool begin(uint8_t sda, uint8_t scl) {
-  Wire.begin(sda, scl, 400000);
+  Wire.begin(sda, scl, pins::I2C_HZ);
   Wire.beginTransmission(MPU);
   if (Wire.endTransmission() != 0) return false;
   writeReg(0x6B, 0x01);  // wake up, gyro clock
