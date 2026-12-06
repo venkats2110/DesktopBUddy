@@ -12,7 +12,8 @@
 // Then it prints the three distances in mm, 10 times a second.
 // Build it with the "tof_test" environment. Upload, press RST, open the
 // Serial Monitor. Type s + Enter to scan and set everything up again,
-// 1 + Enter to retry on a slower 100 kHz bus, 4 + Enter for 400 kHz again.
+// 1 + Enter to retry on a slower 100 kHz bus, 4 + Enter for 400 kHz again,
+// p + Enter for a step-by-step check of the front sensor's start-up.
 
 #include <Arduino.h>
 #include <VL53L0X.h>
@@ -109,6 +110,71 @@ bool startSensor(Tof& s) {
   return true;
 }
 
+// Step-by-step check of the sensor at 0x29, with both cliff sensors held off
+// (so it's the front one). Mirrors what the library's start-up does, but
+// reports which step stalls and how long each took.
+bool waitFor(VL53L0X& d, uint8_t reg, uint8_t mask, bool wantNonZero, uint32_t& ms) {
+  uint32_t t = millis();
+  while (millis() - t < 1000) {
+    uint8_t v = d.readReg(reg) & mask;
+    if ((v != 0) == wantNonZero) { ms = millis() - t; return true; }
+  }
+  ms = 1000;
+  return false;
+}
+
+void probe() {
+  Serial.println("\n=== Step-by-step check of the front sensor ===");
+  for (Tof& s : sensors) {
+    if (s.xshut >= 0) { pinMode(s.xshut, OUTPUT); digitalWrite(s.xshut, LOW); }
+    s.ok = false;
+  }
+  delay(20);
+  if (sensors[0].address != 0x29 && present(sensors[0].address)) {
+    writeReg(sensors[0].address, 0x8A, 0x29);  // back to 0x29
+    delay(5);
+  }
+  if (!present(0x29)) { Serial.println("No sensor at 0x29 - nothing to check."); return; }
+  VL53L0X d;
+  d.setBus(&Wire);
+  Serial.printf("1. Model ID: 0x%02X (should be 0xEE)\n", d.readReg(0xC0));
+
+  // Data init (as in the library)
+  d.writeReg(0x88, 0x00);
+  d.writeReg(0x80, 0x01); d.writeReg(0xFF, 0x01); d.writeReg(0x00, 0x00);
+  uint8_t stopVar = d.readReg(0x91);
+  d.writeReg(0x00, 0x01); d.writeReg(0xFF, 0x00); d.writeReg(0x80, 0x00);
+  Serial.printf("2. Factory value read: 0x%02X\n", stopVar);
+
+  // SPAD info handshake (first place the library can time out)
+  uint32_t ms;
+  d.writeReg(0x80, 0x01); d.writeReg(0xFF, 0x01); d.writeReg(0x00, 0x00);
+  d.writeReg(0xFF, 0x06); d.writeReg(0x83, d.readReg(0x83) | 0x04);
+  d.writeReg(0xFF, 0x07); d.writeReg(0x81, 0x01); d.writeReg(0x80, 0x01);
+  d.writeReg(0x94, 0x6b); d.writeReg(0x83, 0x00);
+  bool spadOk = waitFor(d, 0x83, 0xFF, true, ms);
+  d.writeReg(0x83, 0x01);
+  uint8_t spad = d.readReg(0x92);
+  d.writeReg(0x81, 0x00); d.writeReg(0xFF, 0x06);
+  d.writeReg(0x83, d.readReg(0x83) & ~0x04);
+  d.writeReg(0xFF, 0x01); d.writeReg(0x00, 0x01); d.writeReg(0xFF, 0x00); d.writeReg(0x80, 0x00);
+  Serial.printf("3. Factory SPAD info: %s after %lu ms (value 0x%02X)\n",
+                spadOk ? "OK" : "STALLED", (unsigned long)ms, spad);
+
+  // One measurement with the laser (second place it can time out)
+  d.writeReg(0x0A, 0x04);  // interrupt on "new sample ready"
+  d.writeReg(0x0B, 0x01);  // clear
+  d.writeReg(0x00, 0x01);  // start one measurement
+  bool rangeOk = waitFor(d, 0x13, 0x07, true, ms);
+  uint16_t mm = (uint16_t)d.readReg(0x1E) << 8 | d.readReg(0x1F);
+  uint8_t status = d.readReg(0x14);
+  d.writeReg(0x0B, 0x01);
+  d.writeReg(0x00, 0x00);
+  Serial.printf("4. One laser measurement: %s after %lu ms (raw %u mm, status 0x%02X)\n",
+                rangeOk ? "OK" : "STALLED", (unsigned long)ms, mm, status);
+  Serial.println("=== Send me these 4 lines. Type s to go back to the normal test. ===\n");
+}
+
 void setupSensors() {
   Wire.end();
   Wire.begin(pins::I2C_SDA, pins::I2C_SCL, busHz);
@@ -154,6 +220,7 @@ void loop() {
     if (c == 's') setupSensors();
     if (c == '1') { busHz = 100000; setupSensors(); }  // slower, more forgiving bus
     if (c == '4') { busHz = 400000; setupSensors(); }
+    if (c == 'p') probe();
   }
   static uint32_t next = 0;
   if (millis() < next) return;
