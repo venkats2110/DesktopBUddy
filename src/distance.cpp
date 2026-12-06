@@ -34,8 +34,9 @@ constexpr uint32_t ARM_MS = 1000;       // both cliffs see the desk this long ->
 
 // Recovery: a sensor silent this long is treated as dropped out, and all
 // sensors are restarted (at most once per RESTART_MS).
-constexpr uint32_t SILENT_MS = 500;
+constexpr uint32_t SILENT_MS = 1000;
 constexpr uint32_t RESTART_MS = 3000;
+constexpr uint8_t MAX_RESTARTS = 3;  // failed restarts in a row before giving up
 // ----------------------------------------------------------------------------
 
 struct Sensor {
@@ -63,6 +64,7 @@ volatile bool edgeOn = false, isArmed = false;
 volatile int frontLatest = -1;
 uint32_t lastRestart = 0;
 bool wanted[3] = {false, false, false};  // sensors that started at boot
+uint8_t failedRestarts = 0;
 
 bool present(uint8_t addr) {
   Wire.beginTransmission(addr);
@@ -74,28 +76,48 @@ void emit(Event e, const char* why) {
   if (events) xQueueSend(events, &e, 0);
 }
 
+// Stop a sensor that is still measuring (a running sensor can fail to start
+// again): switch it to single-shot mode and clear its "result ready" flag.
+void stopRanging(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  Wire.write(0x00);  // SYSRANGE_START
+  Wire.write(0x01);
+  Wire.endTransmission();
+  delay(40);  // let a measurement in progress finish
+  Wire.beginTransmission(addr);
+  Wire.write(0x0B);  // SYSTEM_INTERRUPT_CLEAR
+  Wire.write(0x01);
+  Wire.endTransmission();
+}
+
 bool startOne(Sensor& s) {
-  // An ESP32 reset doesn't power-cycle the sensors: one may still sit at the
-  // address it got last time. Send it back to 0x29 first (register 0x8A).
-  if (s.address != 0x29 && present(s.address)) {
-    Wire.beginTransmission(s.address);
-    Wire.write(0x8A);
-    Wire.write(0x29);
-    Wire.endTransmission();
-    delay(5);
-  }
-  if (!present(0x29)) {
+  // An ESP32 reset (or a restart after a dropout) doesn't power-cycle the
+  // sensors, so the front one may still sit at the address it got last time.
+  // Start it right there instead of moving it back to 0x29: if it failed at
+  // 0x29 it would block both cliff sensors.
+  uint8_t at = 0;
+  if (s.address != 0x29 && present(s.address)) at = s.address;
+  else if (present(0x29)) at = 0x29;
+  if (!at) {
     Serial.printf("  %-8s not found\n", s.name);
     return false;
   }
+  if (at != 0x29) stopRanging(at);  // only a sensor kept from before can still be measuring
   s.dev = VL53L0X();
   s.dev.setBus(&Wire);
+  if (at != 0x29) {
+    if (present(0x29)) {  // something else is at 0x29: don't risk renaming it
+      Serial.printf("  %-8s can't restart at 0x%02X: another sensor is at 0x29\n", s.name, at);
+      return false;
+    }
+    s.dev.setAddress(at);  // 0x29 is empty, so this only tells the library where it is
+  }
   s.dev.setTimeout(500);
   if (!s.dev.init()) {
     Serial.printf("  %-8s found but would not start\n", s.name);
     return false;
   }
-  if (s.address != 0x29) s.dev.setAddress(s.address);
+  if (s.address != at) s.dev.setAddress(s.address);
   s.dev.startContinuous();
   s.lastData = millis();
   s.mm = NO_TARGET;
@@ -117,6 +139,12 @@ int startAll() {
   int running = 0;
   for (Sensor& s : sensors) {
     if (s.xshut >= 0) {
+      // A cliff sensor needs 0x29 to itself while it starts. If the front
+      // sensor failed and is still sitting there, keep the cliffs off.
+      if (present(0x29)) {
+        Serial.printf("  %-8s skipped: the front sensor is stuck at 0x29\n", s.name);
+        continue;
+      }
       pinMode(s.xshut, INPUT);  // let this one switch on
       delay(20);
     }
@@ -229,7 +257,12 @@ bool begin(uint8_t sda, uint8_t scl) {
 
 void service() {
   static uint32_t lastPoll = 0, lastLive = 0;
+  static bool first = true;
   uint32_t now = millis();
+  if (first) {  // start the "silent" clocks now, not at start-up (motion set-up takes ~1 s)
+    first = false;
+    for (Sensor& s : sensors) s.lastData = now;
+  }
   if (now - lastPoll < 10) return;
   lastPoll = now;
 
@@ -262,11 +295,18 @@ void service() {
   bool anyDown = false;
   for (int i = 0; i < 3; i++) anyDown |= wanted[i] && !sensors[i].ok;
   (void)lost;
-  if (anyDown && now - lastRestart >= RESTART_MS) {
+  if (anyDown && failedRestarts < MAX_RESTARTS && now - lastRestart >= RESTART_MS) {
     Serial.println("[distance] restarting the distance sensors...");
     startAll();
     cl = Cliff();
     cr = Cliff();
+    bool allBack = true;
+    for (int i = 0; i < 3; i++) allBack &= !wanted[i] || sensors[i].ok;
+    failedRestarts = allBack ? 0 : failedRestarts + 1;
+    if (failedRestarts >= MAX_RESTARTS) {
+      Serial.println("[distance] giving up on restarts. Check the sensor wires, then unplug USB");
+      Serial.println("           for 5 s (a full power-off) and plug it back in.");
+    }
   }
 
   if (live && now - lastLive >= 200) {
