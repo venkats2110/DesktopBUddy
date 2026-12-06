@@ -9,6 +9,8 @@
 //   nudge      |a| spike to 1.59-1.76 g from rest, quiet again within ~0.4 s
 #include "motion.h"
 #include <Wire.h>
+#include "distance.h"
+#include "pins.h"
 
 namespace motion {
 namespace {
@@ -130,6 +132,7 @@ void task(void*) {
   TickType_t wake = xTaskGetTickCount();
   for (;;) {
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(SAMPLE_MS));
+    distance::service();  // this task owns the I2C bus, so it reads the distance sensors too
     float a[3], g[3];
     if (!readSample(a, g)) {
       if (++errors == 50) Serial.println("[motion] sensor stopped answering - loose SDA/SCL wire?");
@@ -291,7 +294,7 @@ void task(void*) {
 }  // namespace
 
 bool begin(uint8_t sda, uint8_t scl) {
-  Wire.begin(sda, scl, 400000);
+  Wire.begin(sda, scl, pins::I2C_HZ);
   Wire.beginTransmission(MPU);
   if (Wire.endTransmission() != 0) return false;
   writeReg(0x6B, 0x01);  // wake up, gyro clock
@@ -324,7 +327,7 @@ bool begin(uint8_t sda, uint8_t scl) {
   events = xQueueCreate(16, sizeof(Event));
   isReady = true;
   // Core 0, so drawing the face on core 1 never delays the readings.
-  xTaskCreatePinnedToCore(task, "motion", 4096, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(task, "motion", 6144, nullptr, 2, nullptr, 0);  // also runs distance::service()
   return true;
 }
 

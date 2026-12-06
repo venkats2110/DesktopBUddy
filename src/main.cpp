@@ -14,13 +14,21 @@
 //   tipped over / dropped  -> crying (stays while it lies tipped; happy when set upright)
 //   sudden nudge           -> surprised
 //
+// Step 3 (distance): three VL53L0X sensors (front 0x30, cliff L 0x31, cliff R 0x29).
+//   hand near the front (within ~19 cm)  -> curious (at most 5 s, so a mug doesn't keep it curious)
+//   very close "boop" (under ~8 cm)      -> happy
+//   a cliff sensor loses the desk         -> scared until both see the desk again
+//   (edge checks only start once both cliff sensors have seen a desk for 1 s, and
+//    are off while the robot is held or tipped over)
+//
 // Who wins when several things happen (higher number wins; equal replaces):
-//   4 crying (tipped / dropped)   3 dizzy (shaken)   2 touch faces (happy, grumpy, love)
-//   1 excited (picked up), asleep   0 surprised (nudged)
-//   So: a fall or a shake always shows; petting beats being held; picking it up
-//   wakes it from sleep, a desk nudge doesn't. Nudges and lifts are ignored while
-//   the head pad is being touched (and 0.6 s after), because touching the head
-//   jiggles the robot.
+//   4 crying (tipped / dropped)   3 dizzy (shaken), scared (edge)
+//   2 touch faces (happy, grumpy, love), boop (happy)
+//   1 excited (picked up), asleep, curious (hand near)   0 surprised (nudged)
+//   So: a fall, a shake or an edge always shows; petting beats being held;
+//   picking it up wakes it from sleep, a desk nudge or a passing hand doesn't
+//   (a boop does). Nudges and lifts are ignored while the head pad is being
+//   touched (and 0.6 s after), because touching the head jiggles the robot.
 //
 // Serial Monitor (115200):
 //   a face name (e.g. "grumpy") shows that face for a few seconds
@@ -32,11 +40,14 @@
 //   cal       - re-learn the untouched value of the pad (hands off!)
 //   motion    - turn motion logging on/off: one line per motion event (for tuning)
 //   mlive     - turn live motion readings on/off (5 per second)
+//   tof       - turn distance logging on/off: one line per distance event
+//   tlive     - turn live distance readings on/off (5 per second)
 
 #include <Arduino.h>
 #include <algorithm>
 #include <vector>
 #include "display_config.h"
+#include "distance.h"
 #include "face_engine.h"
 #include "motion.h"
 #include "pins.h"
@@ -55,8 +66,9 @@ bool showTouch = false;   // print live touch readings
 bool logTouches = false;  // print one line per touch
 
 // Priorities (higher wins, equal replaces).
-constexpr int PRIO_NUDGE = 0, PRIO_LIFT = 1, PRIO_SLEEP = 1, PRIO_TOUCH = 2, PRIO_SHAKE = 3,
-              PRIO_FALL = 4, PRIO_MANUAL = 9;
+constexpr int PRIO_NUDGE = 0, PRIO_LIFT = 1, PRIO_SLEEP = 1, PRIO_HAND = 1, PRIO_TOUCH = 2,
+              PRIO_SHAKE = 3, PRIO_EDGE = 3, PRIO_FALL = 4, PRIO_MANUAL = 9;
+int heldFace = -1;  // index of the reaction face on screen
 
 // Show a face by name and keep it for holdMs, then drift back to neutral.
 // Ignored if a more important face is already showing.
@@ -70,13 +82,17 @@ bool react(const char* faceName, uint32_t holdMs, int prio) {
   if (face::current() != i) face::show(i);
   faceHeld = true;
   heldPrio = prio;
+  heldFace = i;
   faceUntil = holdMs == HOLD_FOREVER ? 0 : millis() + holdMs;
   return true;
 }
 
+bool showing(const char* faceName) { return faceHeld && heldFace == face::find(faceName); }
+
 void releaseFace() {
   faceHeld = false;
   heldPrio = -1;
+  heldFace = -1;
   face::show(neutralFace);
 }
 
@@ -209,6 +225,15 @@ void handleSerial() {
       static bool on = false;
       on = !on;
       motion::setLive(on);
+    } else if (line == "tof") {
+      static bool on = false;
+      on = !on;
+      distance::setDebug(on);
+      Serial.printf("Distance logging %s\n", on ? "on" : "off");
+    } else if (line == "tlive") {
+      static bool on = false;
+      on = !on;
+      distance::setLive(on);
     } else if (line.length()) {
       if (face::find(line.c_str()) >= 0) {
         react(line.c_str(), 4000, PRIO_MANUAL);
@@ -267,8 +292,12 @@ void handleMotion() {
         if (shown && wasDizzy) continue;  // already dizzy: don't log every repeat
         break;
       case motion::Event::PickedUp:
-        if (touchNear) note = " (ignored: head pad touched)";
-        else shown = react("excited", 3000, PRIO_LIFT);
+        if (touchNear) {
+          note = " (ignored: head pad touched)";
+        } else {
+          if (showing("scared")) releaseFace();  // lifting it makes the cliffs see "no desk"
+          shown = react("excited", 3000, PRIO_LIFT);
+        }
         break;
       case motion::Event::Nudged:
         if (touchNear) note = " (ignored: head pad touched)";
@@ -280,6 +309,38 @@ void handleMotion() {
     }
     if (!shown && !*note) note = " (ignored: a more important face is showing)";
     Serial.printf("Motion: %s%s\n", motion::name(e), note);
+  }
+}
+
+void handleDistance() {
+  for (distance::Event e = distance::poll(); e != distance::Event::None; e = distance::poll()) {
+    bool shown = false;
+    const char* note = "";
+    switch (e) {
+      case distance::Event::HandNear:
+        if (showing("asleep")) note = " (asleep: only a boop or a pat wakes it)";
+        else shown = react("curious", 5000, PRIO_HAND);
+        break;
+      case distance::Event::Boop:
+        shown = react("happy", 2000, PRIO_TOUCH);
+        break;
+      case distance::Event::HandGone:
+        if (showing("curious")) releaseFace();
+        shown = true;
+        break;
+      case distance::Event::Edge:
+        shown = react("scared", HOLD_FOREVER, PRIO_EDGE);  // until the desk is back
+        break;
+      case distance::Event::EdgeClear:
+        if (showing("scared") && heldPrio == PRIO_EDGE) releaseFace();
+        shown = true;
+        break;
+      default:
+        shown = true;
+        break;
+    }
+    if (!shown && !*note) note = " (ignored: a more important face is showing)";
+    Serial.printf("Distance: %s%s\n", distance::name(e), note);
   }
 }
 
@@ -303,24 +364,32 @@ void setup() {
 
   touch::begin(pins::TOUCH_HEAD);  // hands off the pad while this runs
 
+  // Distance sensors first: they need the I2C bus to themselves while they
+  // are renamed, before the motion task starts using it.
+  bool haveDistance = distance::begin(pins::I2C_SDA, pins::I2C_SCL);
+  if (!haveDistance) Serial.println("No distance sensors running - check their wiring.");
+
   // Keep the robot still for a second while this learns the gyro offset.
   if (motion::begin(pins::I2C_SDA, pins::I2C_SCL)) {
-    Serial.println("Motion sensor ready (MPU6050 at 0x68).");
+    Serial.println("Motion sensor ready (MPU6050 at 0x68).");  // its task also reads distance
   } else {
     Serial.println("Motion sensor not found - check the GY-87 wiring. Running without it.");
+    if (haveDistance) distance::startTask();
   }
 
   Serial.printf("Deskbot Phase 3: %d faces, head pad on GPIO %d (untouched value %lu).\n",
                 FACE_COUNT, pins::TOUCH_HEAD, (unsigned long)touch::baseline());
   printThresholds();
   Serial.println("Type 'calibrate' to tune the pad, or a face name, 'list', 'touch', 'raw', 'thr', 'cal',");
-  Serial.println("'motion' (log motion events), 'mlive' (live motion readings).");
+  Serial.println("'motion' (log motion events), 'mlive' (live motion readings),");
+  Serial.println("'tof' (log distance events), 'tlive' (live distance readings).");
 }
 
 void loop() {
   handleSerial();
   handleTouch();
   handleMotion();
+  handleDistance();
 
   if (faceHeld && faceUntil != 0 && (int32_t)(millis() - faceUntil) >= 0) releaseFace();
 

@@ -14,6 +14,9 @@ constexpr uint8_t TOUCH_HEAD = 14;
 // Phase 3, step 2: I2C bus shared by the GY-87 and the three VL53L0X sensors.
 constexpr uint8_t I2C_SDA = 8;
 constexpr uint8_t I2C_SCL = 9;
+// 100 kHz: with four boards and long jumper/ribbon wires on the bus, 400 kHz
+// gave dropouts (front sensor going silent, a false "dropped") on 7 Dec.
+constexpr uint32_t I2C_HZ = 100000;
 
 // Phase 3, step 3: XSHUT lines so the VL53L0X sensors can be given their own
 // I2C addresses at boot. The front sensor needs no XSHUT pin: it is the last
