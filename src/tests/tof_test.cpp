@@ -13,7 +13,9 @@
 // Build it with the "tof_test" environment. Upload, press RST, open the
 // Serial Monitor. Type s + Enter to scan and set everything up again,
 // 1 + Enter to retry on a slower 100 kHz bus, 4 + Enter for 400 kHz again,
-// p + Enter for a step-by-step check of the front sensor's start-up.
+// p (or f) + Enter for a step-by-step check of the front sensor's start-up,
+// l / r + Enter for the same check of cliff L / cliff R on its own
+// (type s first, so the front sensor has moved out of the way to 0x30).
 
 #include <Arduino.h>
 #include <VL53L0X.h>
@@ -123,16 +125,41 @@ bool waitFor(VL53L0X& d, uint8_t reg, uint8_t mask, bool wantNonZero, uint32_t& 
   return false;
 }
 
-void probe() {
-  Serial.println("\n=== Step-by-step check of the front sensor ===");
+void probe(int which) {
+  Tof& t = sensors[which];
+  Serial.printf("\n=== Step-by-step check of %s ===\n", t.name);
   for (Tof& s : sensors) {
     if (s.xshut >= 0) { pinMode(s.xshut, OUTPUT); digitalWrite(s.xshut, LOW); }
     s.ok = false;
   }
   delay(20);
-  if (sensors[0].address != 0x29 && present(sensors[0].address)) {
-    writeReg(sensors[0].address, 0x8A, 0x29);  // back to 0x29
-    delay(5);
+  if (which == 0) {
+    if (present(sensors[0].address)) {
+      writeReg(sensors[0].address, 0x8A, 0x29);  // back to 0x29
+      delay(5);
+    }
+  } else {
+    // Both cliff sensors are held off now. The front one must be out of the way at 0x30.
+    if (present(0x29)) {
+      if (!present(0x30)) {
+        Serial.println("The front sensor is still at 0x29. Type s first (it moves to 0x30), then try again.");
+      } else {
+        Serial.println("PROBLEM: a sensor answers at 0x29 even though both cliff SHUT pins are held LOW.");
+        Serial.println("  -> a SHUT wire isn't reaching its sensor: check GPIO 15 -> cliff L SHUT");
+        Serial.println("     and GPIO 21 -> cliff R SHUT (SHUT is the last pin, after INT).");
+      }
+      return;
+    }
+    Serial.printf("0. Both cliffs held off: nothing at 0x29 - SHUT wires are holding them off (good)\n");
+    pinMode(t.xshut, INPUT);  // switch only this one on
+    delay(20);
+    if (!present(0x29)) {
+      Serial.printf("PROBLEM: %s didn't appear when GPIO %d let it switch on.\n", t.name, t.xshut);
+      Serial.println("  -> check its VIN (3.3 V?), GND, SDA and SCL wires, and that its SHUT wire");
+      Serial.printf("     goes to GPIO %d (measure its SHUT pin now: should be about 3 V).\n", t.xshut);
+      return;
+    }
+    Serial.printf("0b. %s switched on alone at 0x29 (good)\n", t.name);
   }
   if (!present(0x29)) { Serial.println("No sensor at 0x29 - nothing to check."); return; }
   VL53L0X d;
@@ -220,7 +247,9 @@ void loop() {
     if (c == 's') setupSensors();
     if (c == '1') { busHz = 100000; setupSensors(); }  // slower, more forgiving bus
     if (c == '4') { busHz = 400000; setupSensors(); }
-    if (c == 'p') probe();
+    if (c == 'p' || c == 'f') probe(0);  // front
+    if (c == 'l') probe(1);              // cliff L on its own
+    if (c == 'r') probe(2);              // cliff R on its own
   }
   static uint32_t next = 0;
   if (millis() < next) return;
