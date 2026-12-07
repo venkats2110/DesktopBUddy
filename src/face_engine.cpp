@@ -193,6 +193,43 @@ void spiral(float x, float y, float R, float rot, uint16_t c) {
 
 struct Eye { float ex, ey, w, h; int side; };
 
+// ---------- battery icon ----------
+struct BatteryIcon { bool visible = false; int pct = 0; bool charging = false; bool flash = false; };
+BatteryIcon batt;
+
+constexpr uint16_t ICON_GREY  = 0xCE59;  // #C8C8C8
+constexpr uint16_t ICON_GREEN = 0x46E8;  // #44DD44
+constexpr uint16_t ICON_AMBER = 0xFE00;  // #FFC000
+constexpr uint16_t ICON_RED   = 0xFA08;  // #FF4040
+constexpr uint16_t ICON_WHITE = 0xFFFF;
+
+void drawBattery(uint32_t t) {
+  if (!batt.visible) return;
+  if (batt.flash && (t / 500) % 2) return;  // blink twice a second
+  const float bw = 34, bh = 16, bx = W - bw - 16, by = 12;
+  int pct = batt.pct < 0 ? 0 : (batt.pct > 100 ? 100 : batt.pct);
+  uint16_t level = pct > 50 ? ICON_GREEN : (pct >= 20 ? ICON_AMBER : ICON_RED);
+
+  aaRoundRect(bx, by, bw, bh, 3.5f, ICON_GREY);           // case
+  aaRoundRect(bx + 2, by + 2, bw - 4, bh - 4, 2, BG);      // hollow
+  aaRoundRect(bx + bw - 0.5f, by + 5, 3.5f, 6, 1.2f, ICON_GREY);  // terminal
+  float fillW = (bw - 6) * pct / 100.0f;
+  if (fillW > 0.5f) aaRoundRect(bx + 3, by + 3, fillW, bh - 6, 1.2f, level);
+
+  if (batt.charging) {  // lightning bolt across the middle
+    float cx = bx + bw / 2, cy = by + bh / 2;
+    aaTriangle(cx + 3, by - 2, cx - 6, cy + 1.5f, cx + 1, cy + 1.5f, ICON_WHITE);
+    aaTriangle(cx - 1, cy - 1.5f, cx + 6, cy - 1.5f, cx - 3, by + bh + 2, ICON_WHITE);
+  }
+
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%d%%", pct);
+  spr.setFont(&fonts::FreeSansBold9pt7b);
+  spr.setTextDatum(textdatum_t::middle_right);
+  spr.setTextColor(ICON_GREY);
+  spr.drawString(buf, (int)(bx - 6), (int)(by + bh / 2 + 1));
+}
+
 void drawFace(const Face& p, uint16_t ec, uint32_t t, float blink, float bob) {
   spr.fillScreen(BG);
   float lx = clampf(p.lookX + gx, -1, 1), ly = clampf(p.lookY + gy, -1, 1);
@@ -368,7 +405,15 @@ void update() {
   float bob = sinf(now / 900.0f) * 1.6f;  // breathing
 
   drawFace(f, ec, now, blink, bob);
+  drawBattery(now);
   spr.pushSprite(lcd, 0, 0);
+}
+
+void setBattery(bool visible, int pct, bool charging, bool flash) {
+  batt.visible = visible;
+  batt.pct = pct;
+  batt.charging = charging;
+  batt.flash = flash;
 }
 
 }  // namespace face

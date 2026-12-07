@@ -24,4 +24,8 @@ int current();
 // Draw one frame. Call this every loop.
 void update();
 
+// Small battery icon with % in the top-right corner, drawn over the face.
+// charging adds a lightning bolt; flash makes it blink (low battery).
+void setBattery(bool visible, int pct, bool charging, bool flash);
+
 }  // namespace face
